@@ -1,0 +1,81 @@
+name: Verify upstream Snell v6 headroom
+on:
+  push:
+    branches: [test/upstream-snellv6-20261222]
+    paths: ['.github/workflows/verify-upstream-headroom.yml']
+permissions:
+  contents: read
+jobs:
+  isolated-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout existing regression fixture
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: a6a9f78f8172f75e7c686accca662fe9b58ae37e
+          path: fixture
+          persist-credentials: false
+      - name: Checkout exact upstream used by sing-box 1.14.5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: SagerNet/sing-snell
+          ref: 6dfe590430a8606dd314df961af87e715695eb91
+          path: upstream
+          persist-credentials: false
+      - name: Install Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - name: Pin the sing dependency and add original regression
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          go version
+          test "$(git rev-parse HEAD)" = "6dfe590430a8606dd314df961af87e715695eb91"
+          cp ../fixture/snellv6/shaped_test.go snellv6/dot_headroom_regression_test.go
+          go mod edit -require=github.com/sagernet/sing@v0.9.7-0.20261125120655-610c8699131b
+          go list -mod=mod -m github.com/sagernet/sing
+          test "$(go list -mod=mod -m -f '{{.Version}}' github.com/sagernet/sing)" = "v0.9.7-0.20261125120655-610c8699131b"
+      - name: Run positive control and exact upstream regression
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          go test -mod=mod ./snellv6 -run '^TestShapedWriterMakeBufferRecordUsesSufficientInputSpace$' -count=1 -v
+          set +e
+          go test -mod=mod ./snellv6 -run '^TestShapedWriterWritePacketBufferFallsBackForInsufficientHeadroom$' -count=1 -v > upstream.log 2>&1
+          rc=$?
+          set -e
+          cat upstream.log
+          if [ "$rc" -eq 0 ]; then
+            echo "UNPATCHED_REGRESSION=PASS"
+          elif grep -q 'panic: buffer overflow:' upstream.log; then
+            echo "UNPATCHED_REGRESSION=REPRODUCED_PANIC"
+          else
+            echo "UNPATCHED_REGRESSION=INCONCLUSIVE"
+            exit 1
+          fi
+      - name: Apply narrow guard in runner only and run paired control
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("snellv6/shaped.go")
+          s=p.read_text()
+          a="\tfront := buffer.ExtendHeader(frontLen)"
+          b="\tif buffer.Start() < frontLen || (dataLen > 0 && buffer.FreeLen() < snell.AEADTagLen) {\n\t\treturn w.makeSliceRecord(buffer.Bytes())\n\t}\n"+a
+          assert s.count(a)==1
+          s=s.replace(a,b,1)
+          start=s.index("func (w *shapedWriter) WritePacketBuffer(")
+          end=s.index("\nfunc ",start+1)
+          before=s[start:end]
+          a="\trecord := w.makeBufferRecord(buffer)\n\t_, err := w.upstream.Write(record.Bytes())"
+          b="\trecord := w.makeBufferRecord(buffer)\n\tif record != buffer {\n\t\tbuffer.Release()\n\t}\n\t_, err := w.upstream.Write(record.Bytes())"
+          assert before.count(a)==1
+          s=s[:start]+before.replace(a,b,1)+s[end:]
+          p.write_text(s)
+          PY
+          go test -mod=mod ./snellv6 -run '^TestShapedWriter(WritePacketBufferFallsBackForInsufficientHeadroom|MakeBufferRecordUsesSufficientInputSpace)$' -count=1 -v
+          echo "GUARDED_REGRESSION=PASS"
